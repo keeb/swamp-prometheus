@@ -39,6 +39,23 @@ const RegisterArgs = z.object({
   ).describe("IP address of the target VM"),
 });
 
+const SyncTargetsArgs = z.object({
+  targets: z.array(z.object({
+    vmName: z.string().describe("Invalid hostnames (e.g. unnamed VMs) are skipped"),
+    ip: z.string().nullable(),
+    status: z.string().optional(),
+    version: z.number().optional().describe("Record version; the highest per vmName wins"),
+  })).describe(
+    "Every fleet VM (e.g. from fleet.sync); running ones with a reachable node_exporter are scraped",
+  ),
+  fileName: z.string().regex(/^[a-z0-9-]+\.json$/).default("fleet.json").describe(
+    "file_sd file this method owns (other files in targetsDir are left alone)",
+  ),
+  probe: z.boolean().default(true).describe(
+    "Only include VMs whose :9100/metrics answers (from wherever this runs)",
+  ),
+});
+
 const InspectArgs = z.object({});
 
 const ReloadArgs = z.object({});
@@ -251,6 +268,17 @@ export const model = {
       lifetime: "infinite" as const,
       garbageCollection: 10,
     },
+    "fleetTargets": {
+      description: "The dynamic fleet file_sd file written by syncTargets",
+      schema: z.object({
+        file: z.string(),
+        instances: z.array(z.string()),
+        noExporter: z.array(z.string()),
+        timestamp: z.string(),
+      }),
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
+    },
     "target": {
       description: "Prometheus scrape target registration",
       schema: TargetSchema,
@@ -421,6 +449,87 @@ export const model = {
           success: true,
           targetFile,
           targetIp,
+          timestamp: new Date().toISOString(),
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    syncTargets: {
+      description:
+        "Write ONE file_sd file listing every running fleet VM whose node_exporter answers — the dynamic alternative to per-VM register. Removes per-VM files for those VMs so nothing is scraped twice.",
+      arguments: SyncTargetsArgs,
+      execute: async (
+        args: z.input<typeof SyncTargetsArgs>,
+        context: HubContext,
+      ) => {
+        const parsed = SyncTargetsArgs.parse(args);
+        const { fileName, probe } = parsed;
+        // data.findBySpec yields every version of every VM record — keep the latest
+        const latest = new Map<string, (typeof parsed.targets)[number]>();
+        for (const t of parsed.targets) {
+          const cur = latest.get(t.vmName);
+          if (!cur || (t.version ?? 0) >= (cur.version ?? 0)) latest.set(t.vmName, t);
+        }
+        const targets = [...latest.values()];
+        const { host, user } = sshTarget(context);
+        const targetsDir = assertAbsPath(
+          "targetsDir",
+          context.globalArgs.targetsDir,
+        ).replace(/\/+$/, "");
+        const log = context.logger;
+
+        const candidates = targets.filter((t) =>
+          VmName.safeParse(t.vmName).success &&
+          t.ip && TARGET_HOST_RE.test(t.ip) &&
+          (t.status === undefined || t.status === "running")
+        );
+        const answering = async (ip: string) => {
+          if (!probe) return true;
+          try {
+            const res = await fetch(`http://${ip}:9100/metrics`, {
+              signal: AbortSignal.timeout(3000),
+            });
+            await res.body?.cancel();
+            return res.ok;
+          } catch {
+            return false;
+          }
+        };
+        const checks = await Promise.all(
+          candidates.map(async (t) => ({ t, ok: await answering(t.ip!) })),
+        );
+        const scraped = checks.filter((c) => c.ok).map((c) => c.t);
+        const skipped = checks.filter((c) => !c.ok).map((c) => c.t.vmName);
+        scraped.sort((a, b) => a.vmName.localeCompare(b.vmName));
+
+        const body = JSON.stringify(
+          scraped.map((t) => ({
+            targets: [`${t.ip}:9100`],
+            labels: { instance: t.vmName, job: "node" },
+          })),
+          null,
+          2,
+        );
+        const file = `${targetsDir}/${fileName}`;
+        // per-VM files from the old register flow would double-scrape these VMs
+        const perVm = targets.filter((t) => VmName.safeParse(t.vmName).success).map((t) => shellQuote(`${targetsDir}/${t.vmName}.json`))
+          .join(" ");
+        await sshExec(
+          host,
+          user,
+          `echo ${toBase64(body)} | base64 -d > ${shellQuote(`${file}.tmp`)} && mv ${shellQuote(`${file}.tmp`)} ${shellQuote(file)}` +
+            (perVm ? ` && rm -f ${perVm}` : ""),
+        );
+        log.info("{file}: {n} target(s) [{names}]; no node_exporter: {skipped}", {
+          file,
+          n: scraped.length,
+          names: scraped.map((t) => t.vmName).join(", "),
+          skipped: skipped.join(", ") || "none",
+        });
+        const handle = await context.writeResource("fleetTargets", "fleetTargets", {
+          file,
+          instances: scraped.map((t) => t.vmName),
+          noExporter: skipped,
           timestamp: new Date().toISOString(),
         });
         return { dataHandles: [handle] };
